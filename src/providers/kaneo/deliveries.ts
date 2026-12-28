@@ -9,6 +9,7 @@ import {
   queueWebhookRun,
   saveWebhookReceipt,
 } from "../../triggers/webhook/index.js";
+import { completionPlan } from "./completion.js";
 import { id, type KaneoConfig } from "./api.js";
 
 export const transition = z.object({
@@ -21,7 +22,11 @@ export const transition = z.object({
   }),
 });
 type Transition = z.infer<typeof transition>;
-const saved = transition.extend({ origin: z.string(), label: z.string() });
+const saved = transition.extend({
+  origin: z.string(),
+  label: z.string(),
+  reviewStatus: id.optional(),
+});
 interface DeliveryLease extends Record<string, unknown> {
   receiptId: string;
   claimId: string;
@@ -36,7 +41,7 @@ export type DeliveryClaim = DeliveryLease & { event: z.infer<typeof saved> };
 export type Decision =
   | { state: "failed" | "ignored"; reason: string }
   | { state: "pending"; reason: string; delayMs: number }
-  | { state: "dispatch"; body: string };
+  | { state: "dispatch"; body: string; movementId?: string };
 
 export class KaneoDeliveries {
   constructor(
@@ -61,6 +66,7 @@ export class KaneoDeliveries {
       if (!trigger.enabled) return acceptanceResponse({ status: "disabled" });
       const receipt = await saveWebhookReceipt(client, trigger, deliveryId, new Date(), {
         ...event,
+        reviewStatus: this.config.reviewStatus,
         origin,
         label,
       });
@@ -98,6 +104,7 @@ export class KaneoDeliveries {
       parsed.data.origin !== this.config.origin ||
       parsed.data.project.id !== this.config.projectId ||
       parsed.data.data.newStatus !== this.config.status ||
+      parsed.data.reviewStatus !== this.config.reviewStatus ||
       parsed.data.label !== this.config.label
     ) {
       await this.record(this.runtime, claim, { state: "failed", reason: "binding_changed" });
@@ -137,6 +144,11 @@ export class KaneoDeliveries {
       );
       if (overlap.rowCount)
         return this.record(client, claim, { state: "ignored", reason: "overlapping_move" });
+      const plan = completionPlan(revision.normalized_configuration, this.config.reviewStatus);
+      if (plan.kind === "invalid")
+        return this.record(client, claim, { state: "failed", reason: plan.reason });
+      if (plan.kind === "hub" && !decision.movementId)
+        return this.record(client, claim, { state: "failed", reason: "status_history_missing" });
       await queueWebhookRun(client, {
         trigger,
         revision,
@@ -147,9 +159,19 @@ export class KaneoDeliveries {
           receivedAt: claim.receivedAt.toISOString(),
           body: decision.body,
         },
-        outputContext: { ...card, endpointId },
+        outputContext: {
+          ...card,
+          endpointId,
+          ...(plan.kind === "agent" ? { receiptId: claim.receiptId } : {}),
+        },
         now: new Date(),
       });
+      if (plan.kind !== "none") {
+        await client.query(
+          `insert into kaneo_completions (receipt_id,review_status,movement_id) values ($1,$2,$3)`,
+          [claim.receiptId, this.config.reviewStatus ?? null, decision.movementId ?? null],
+        );
+      }
       await this.record(client, claim, { state: "dispatched", reason: null });
     });
   }
@@ -209,9 +231,11 @@ export class KaneoDeliveries {
       rows: [row],
     } = await this.runtime.query(
       `select d.receipt_id as "receiptId", d.state, d.reason, d.attempts, d.replays,
-         d.updated_at as "updatedAt", r.id as "runId", r.status as "runStatus"
+         d.updated_at as "updatedAt", r.id as "runId", r.status as "runStatus",
+         c.state as "completionState", c.reason as "completionReason", c.comment_id as "commentId"
        from kaneo_deliveries d join provider_event_receipts e on e.id=d.receipt_id
        left join trigger_runs r on r.provider_event_receipt_id=d.receipt_id
+       left join kaneo_completions c on c.receipt_id=d.receipt_id
        where e.organization_id=$1 and d.endpoint_id=$2 and d.receipt_id=$3`,
       params,
     );

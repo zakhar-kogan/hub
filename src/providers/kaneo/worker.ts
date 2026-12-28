@@ -1,12 +1,16 @@
 import type { EntitlementsService } from "../../entitlements/service.js";
+import type { KaneoCompletion } from "./completion.js";
 import { logger } from "../../logger.js";
 import type { TriggerSource } from "../../triggers/index.js";
 import { DeliveryError, type KaneoApi } from "./api.js";
 import type { Decision, DeliveryClaim, KaneoDeliveries } from "./deliveries.js";
 
-const maxAttempts = 4;
+export const maxAttempts = 4;
 
-export function failure(error: unknown, attempts: number): Decision {
+export function failure(
+  error: unknown,
+  attempts: number,
+): Exclude<Decision, { state: "dispatch" }> {
   if (error instanceof DeliveryError) {
     if (error.transient && attempts < maxAttempts) {
       const delayMs = Math.max(1_000 * 2 ** (attempts - 1), error.retryAfterMs);
@@ -26,6 +30,7 @@ export class KaneoWorker implements TriggerSource {
     private readonly store: KaneoDeliveries,
     private readonly api: KaneoApi,
     private readonly entitlements: EntitlementsService,
+    readonly completion?: KaneoCompletion,
   ) {}
 
   async start() {
@@ -50,7 +55,9 @@ export class KaneoWorker implements TriggerSource {
 
   private async tick() {
     try {
-      this.schedule((await this.runOne()) ? 0 : 1_000);
+      const delivered = await this.runOne();
+      const completed = await this.completion?.runOne();
+      this.schedule(delivered || completed ? 0 : 1_000);
     } catch {
       // A failed database transaction leaves the receipt recoverable after its lease.
       logger.error({ operation: "kaneo.worker" }, "Could not process a Kaneo delivery");
@@ -84,6 +91,17 @@ export class KaneoWorker implements TriggerSource {
     const { used, limit } = await this.entitlements.usage(organizationId, "executions.monthly");
     if (limit !== null && used >= limit)
       return { state: "failed", reason: "execution_limit_reached" };
+    if (event.reviewStatus) {
+      const move = await this.api.movement(task.id);
+      if (
+        move.newStatus !== event.data.newStatus ||
+        move.oldStatus !== event.data.oldStatus ||
+        Date.parse(move.createdAt) > Date.parse(event.timestamp)
+      ) {
+        return { state: "ignored", reason: "status_changed" };
+      }
+      return { state: "dispatch", body, movementId: move.id };
+    }
     return { state: "dispatch", body };
   }
 }

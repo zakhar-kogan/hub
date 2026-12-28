@@ -2,19 +2,22 @@ import { z } from "zod";
 import { readBoundedRequestBody } from "../../http/request-body.js";
 
 export const id = z.string().regex(/^[\w-]+$/u);
-export const configuration = z.object({
-  origin: z
-    .string()
-    .url()
-    .refine((value) => new URL(value).protocol === "https:" && new URL(value).origin === value),
-  projectId: id,
-  endpointId: z.string().regex(/^wh_[\w-]{32}$/u),
-  token: z.string().regex(/^whsec_[\w-]{43}$/u),
-  secret: z.string().min(16),
-  apiKey: z.string().min(1),
-  status: z.string().min(1),
-  label: z.string().min(1),
-});
+export const configuration = z
+  .object({
+    origin: z
+      .string()
+      .url()
+      .refine((value) => new URL(value).protocol === "https:" && new URL(value).origin === value),
+    projectId: id,
+    endpointId: z.string().regex(/^wh_[\w-]{32}$/u),
+    token: z.string().regex(/^whsec_[\w-]{43}$/u),
+    secret: z.string().min(16),
+    apiKey: z.string().min(1),
+    status: z.string().min(1),
+    label: z.string().min(1),
+    reviewStatus: id.optional(),
+  })
+  .refine((config) => config.status !== config.reviewStatus);
 export type KaneoConfig = z.infer<typeof configuration>;
 
 const taskSchema = z.object({
@@ -53,6 +56,7 @@ export class KaneoApi {
     path: string,
     schema: z.ZodType<T>,
     data?: Record<string, string>,
+    method: "POST" | "PUT" = "POST",
   ): Promise<T> {
     const signal = AbortSignal.timeout(5_000);
     try {
@@ -63,7 +67,7 @@ export class KaneoApi {
         },
         redirect: "error",
         signal,
-        ...(data === undefined ? {} : { method: "POST", body: JSON.stringify(data) }),
+        ...(data === undefined ? {} : { method, body: JSON.stringify(data) }),
       });
       if (!response.ok) {
         const status = response.status;
@@ -108,8 +112,58 @@ export class KaneoApi {
   async comment(taskId: string, comment: string) {
     return this.request(
       "activity/comment",
-      z.object({ id, type: z.literal("comment"), taskId: z.literal(taskId) }),
+      z.object({
+        id,
+        type: z.literal("comment"),
+        taskId: z.literal(taskId),
+        userId: id,
+        content: z.literal(comment),
+      }),
       { taskId, comment },
+    );
+  }
+
+  async identity() {
+    return (await this.request("user/me", z.object({ id }))).id;
+  }
+
+  async activity(taskId: string) {
+    return this.request(
+      "activity/" + taskId,
+      z.array(
+        z.object({
+          id,
+          taskId: z.literal(taskId),
+          type: z.string(),
+          userId: z.string().nullish(),
+          content: z.string().nullish(),
+          createdAt: z.iso.datetime({ offset: true }),
+          eventData: z.unknown().optional(),
+        }),
+      ),
+    );
+  }
+
+  async movement(taskId: string) {
+    // Kaneo orders activities newest first. Comparing IDs catches a move out and back.
+    const latest = (await this.activity(taskId)).find((entry) => entry.type === "status_changed");
+    const change = z
+      .object({ oldStatus: z.string(), newStatus: z.string() })
+      .safeParse(latest?.eventData);
+    if (!latest || !change.success) throw new DeliveryError("status_history_missing");
+    return { ...latest, ...change.data };
+  }
+
+  async moveToReview(taskId: string, status: string) {
+    return this.request(
+      "task/status/" + taskId,
+      z.object({
+        id: z.literal(taskId),
+        projectId: z.literal(this.config.projectId),
+        status: z.literal(status),
+      }),
+      { status },
+      "PUT",
     );
   }
 }

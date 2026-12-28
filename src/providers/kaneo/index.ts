@@ -8,6 +8,7 @@ import type { DatabaseRuntime } from "../../db/runtime/index.js";
 import type { OperationAuthenticator } from "../../auth/operation-auth.js";
 import { KaneoApi, configuration, id, type KaneoConfig } from "./api.js";
 import { transition, KaneoDeliveries } from "./deliveries.js";
+import { KaneoCompletion } from "./completion.js";
 import { KaneoWorker } from "./worker.js";
 import type { ProviderRegistration } from "../registration.js";
 
@@ -22,6 +23,7 @@ export function readKaneoConfig(env: NodeJS.ProcessEnv): KaneoConfig | undefined
     apiKey: env["PASEO_HUB_KANEO_API_KEY"],
     status: env["PASEO_HUB_KANEO_STATUS"],
     label: env["PASEO_HUB_KANEO_LABEL"],
+    reviewStatus: env["PASEO_HUB_KANEO_REVIEW_STATUS"],
   });
   if (!result.success) throw new Error("Invalid Paseo Hub Kaneo configuration");
   return result.data;
@@ -88,6 +90,7 @@ export async function handleDeliveryOperation(
 export function kaneoReply(
   config: KaneoConfig,
   api: KaneoApi,
+  completion?: KaneoCompletion,
 ): ProviderRegistration["outputs"][number] {
   const { origin, projectId, endpointId } = config;
   const target = z.object({
@@ -96,17 +99,21 @@ export function kaneoReply(
     projectId: z.literal(projectId),
     endpointId: z.literal(endpointId),
     taskId: id,
+    receiptId: z.uuid().optional(),
   });
   return {
     type: "kaneo.reply",
     tool: replyOutputTool,
     available: (context) => target.safeParse(context).success,
     async execute(input) {
-      const { taskId } = target.parse(input.outputContext);
+      const { taskId, receiptId } = target.parse(input.outputContext);
       const content = z.string().regex(/\S/u).parse(input.args["content"]);
       const comment = z.string().max(10000).parse(withExecutionLink(content, input.openInPaseoUrl));
       if (!(await api.task(taskId))) throw new Error("Kaneo task left the configured project");
-      await api.comment(taskId, comment);
+      if (receiptId) {
+        if (!completion) throw new Error("Kaneo confirmation unavailable");
+        await completion.reply(receiptId, input.agentExecutionId, taskId, comment);
+      } else await api.comment(taskId, comment);
     },
   };
 }
@@ -122,11 +129,12 @@ export function kaneoRegistrations(
   if (!config) return [];
   const store = new KaneoDeliveries(runtime, config);
   const api = new KaneoApi(config, send);
+  const completion = new KaneoCompletion(runtime, config, api);
   return [
     {
       connection: { name: "kaneo", status: () => ({}), actions: {} },
       triggerProviders: [],
-      sources: [new KaneoWorker(store, api, entitlements)],
+      sources: [new KaneoWorker(store, api, entitlements, completion)],
       requests: [
         {
           name: "kaneo.events",
@@ -138,7 +146,7 @@ export function kaneoRegistrations(
           handle: (request) => handleDeliveryOperation(request, auth, store),
         },
       ],
-      outputs: [kaneoReply(config, api)],
+      outputs: [kaneoReply(config, api, completion)],
     },
   ];
 }

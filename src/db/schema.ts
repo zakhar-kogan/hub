@@ -1705,6 +1705,41 @@ export const kaneoDeliveries = pgTable(
   ],
 );
 
+export const kaneoCompletions = pgTable(
+  "kaneo_completions",
+  {
+    receiptId: uuid("receipt_id")
+      .primaryKey()
+      .references(() => kaneoDeliveries.receiptId, { onDelete: "cascade" }),
+    reviewStatus: text("review_status"),
+    movementId: text("movement_id"),
+    state: text().notNull().default("waiting"),
+    reason: text(),
+    attempts: integer().notNull().default(0),
+    availableAt: timestamp("available_at", { withTimezone: true }).notNull().defaultNow(),
+    claimId: uuid("claim_id"),
+    commentHash: text("comment_hash"),
+    authorId: text("author_id"),
+    commentId: text("comment_id"),
+    moveStartedAt: timestamp("move_started_at", { withTimezone: true }),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("kaneo_completions_waiting_idx")
+      .on(table.availableAt)
+      .where(sql`${table.state} = 'waiting'`),
+    check("kaneo_completions_state", sql`${table.state} in ('waiting', 'done', 'attention')`),
+    check(
+      "kaneo_completions_review",
+      sql`(${table.reviewStatus} is null) = (${table.movementId} is null)`,
+    ),
+    check(
+      "kaneo_completions_write",
+      sql`${table.moveStartedAt} is null or (${table.commentId} is not null and ${table.reviewStatus} is not null)`,
+    ),
+  ],
+);
+
 export const executionAuthorities = pgTable("execution_authorities", {
   executionId: uuid("execution_id")
     .primaryKey()

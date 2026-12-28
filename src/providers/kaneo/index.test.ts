@@ -141,9 +141,15 @@ it("scopes a confirmed reply to the verified task", async () => {
     await expect(reply.execute({ ...call, args: { content } })).rejects.toThrow();
   }
   expect(send).not.toHaveBeenCalled();
-  send
-    .mockResolvedValueOnce(Response.json(task))
-    .mockResolvedValueOnce(Response.json({ id: "comment", taskId: task.id, type: "comment" }));
+  send.mockResolvedValueOnce(Response.json(task)).mockResolvedValueOnce(
+    Response.json({
+      id: "comment",
+      taskId: task.id,
+      type: "comment",
+      userId: "bot",
+      content: "Ready",
+    }),
+  );
   await reply.execute(call);
   expect(send).toHaveBeenLastCalledWith(
     "https://kaneo.test/api/activity/comment",

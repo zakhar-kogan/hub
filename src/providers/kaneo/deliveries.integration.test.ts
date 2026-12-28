@@ -23,12 +23,13 @@ afterAll(async () => {
   await postgres?.stop();
 }, 120_000);
 
-async function setup() {
+async function setup(reviewStatus?: string) {
   const { runtime, database } = storage;
   const { organizationId, triggerStore, userId } = await addOrganization(storage);
   const { trigger, initialWebhookSecret } = await triggerStore.save({ yaml: webhookYaml, userId });
   const [endpoint] = await database.webhooks.list(organizationId);
   const config = {
+    reviewStatus,
     origin: "https://kaneo.test",
     projectId: "project",
     endpointId: endpoint!.endpointId,
@@ -230,5 +231,37 @@ it("does not launch an edited trigger or accept a rotated endpoint token", async
   await database.webhooks.rotate(organizationId, trigger.id);
   await worker().runOne();
   expect(await inspect(rotated)).toMatchObject({ state: "failed", reason: "endpoint_unavailable" });
+  expect(await runs()).toBe(0);
+});
+
+it("blocks automatic review without a structured result or when the agent has a competing reply grant", async () => {
+  const { userId, trigger, triggerStore, send, accept, inspect, worker, runs, task } =
+    await setup("in-review");
+  const at = new Date().toISOString();
+  const history = [
+    {
+      id: "move",
+      type: "status_changed",
+      taskId: task.id,
+      createdAt: at,
+      eventData: { oldStatus: "to-do", newStatus: task.status },
+    },
+  ];
+  for (const reason of ["review_contract_required", "multiple_summary_writers"]) {
+    const receipt = await accept();
+    send
+      .mockResolvedValueOnce(Response.json(task))
+      .mockResolvedValueOnce(Response.json([{ name: "agent" }]))
+      .mockResolvedValueOnce(Response.json(history));
+    await worker().runOne();
+    expect(await inspect(receipt)).toMatchObject({ state: "failed", reason });
+    if (reason === "review_contract_required") {
+      await triggerStore.save({
+        userId,
+        triggerId: trigger.id,
+        yaml: webhookYaml + "  outputs:\n    kaneo.reply: { max: 1 }\n",
+      });
+    }
+  }
   expect(await runs()).toBe(0);
 });

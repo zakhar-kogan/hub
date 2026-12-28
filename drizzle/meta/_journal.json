@@ -414,6 +414,13 @@
       "when": 1798434676896,
       "tag": "0058_kaneo_deliveries",
       "breakpoints": true
+    },
+    {
+      "idx": 59,
+      "version": "7",
+      "when": 1798435375209,
+      "tag": "0059_kaneo_completions",
+      "breakpoints": true
     }
   ]
 }
