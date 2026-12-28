@@ -165,7 +165,7 @@ async function createProductionRuntime(): Promise<ApplicationRuntime> {
       billing,
       registrations: [
         ...providerRuntime.registrations(),
-        ...kaneoRegistrations(process.env, database.webhooks, entitlements.service),
+        ...kaneoRegistrations(process.env, runtime, entitlements.service, auth.publicCredentials),
       ],
       providerApplications,
       publicBaseUrl: identity.appUrl,

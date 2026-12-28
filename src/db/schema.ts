@@ -1676,6 +1676,35 @@ export const triggerWebhooks = pgTable("trigger_webhooks", {
   windowCount: integer("window_count").notNull().default(0),
 });
 
+// Signed transitions need current task data before a workflow can be queued. The receipt
+// holds the verified facts. This row tracks the bounded enrichment and its recoverable lease.
+export const kaneoDeliveries = pgTable(
+  "kaneo_deliveries",
+  {
+    receiptId: uuid("receipt_id")
+      .primaryKey()
+      .references(() => providerEventReceipts.id, { onDelete: "cascade" }),
+    endpointId: text("endpoint_id").notNull(),
+    configurationRevisionId: uuid("configuration_revision_id").notNull(),
+    state: text().notNull().default("pending"),
+    reason: text(),
+    attempts: integer().notNull().default(0),
+    replays: integer().notNull().default(0),
+    claimId: uuid("claim_id"),
+    availableAt: timestamp("available_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("kaneo_deliveries_pending_idx")
+      .on(table.endpointId, table.availableAt)
+      .where(sql`${table.state} = 'pending'`),
+    check(
+      "kaneo_deliveries_state",
+      sql`${table.state} in ('pending', 'dispatched', 'ignored', 'failed')`,
+    ),
+  ],
+);
+
 export const executionAuthorities = pgTable("execution_authorities", {
   executionId: uuid("execution_id")
     .primaryKey()

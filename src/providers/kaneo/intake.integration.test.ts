@@ -9,6 +9,7 @@ import { authorityWithoutCredentials, fakeDaemonConnection } from "../../test-ut
 import { readMcpMessage } from "../../test-utils/mcp-response.js";
 import { createWorkflowV2Fixture } from "../../test-utils/workflow-v2-fixture.js";
 import { webhookYaml } from "../../triggers/webhook/test-fixture.js";
+import { KaneoWorker } from "./worker.js";
 import { kaneoRegistrations } from "./index.js";
 
 it("dispatches duplicate signed moves once and requires one reply on the original card", async () => {
@@ -41,8 +42,9 @@ it("dispatches duplicate signed moves once and requires one reply on the origina
       PASEO_HUB_KANEO_STATUS: task.status,
       PASEO_HUB_KANEO_LABEL: "agent",
     },
-    database.webhooks,
+    runtime,
     entitlements,
+    { authorize: async () => ({ status: "unauthorized" }) },
     async (url, init) => {
       if (url === "https://kaneo.test/api/activity/comment" && typeof init?.body === "string") {
         comments.push(JSON.parse(init.body));
@@ -72,10 +74,18 @@ it("dispatches duplicate signed moves once and requires one reply on the origina
   const [first, replay] = await Promise.all([post(), post()]);
   expect([first.status, replay.status]).toEqual([202, 202]);
   const accepted = z
-    .object({ runId: z.uuid(), status: z.literal("accepted") })
+    .object({ receiptId: z.uuid(), status: z.literal("accepted") })
     .parse(await first.json());
   expect(await replay.json()).toEqual(accepted);
-  const runs = await runtime.query("select output_context from trigger_runs");
+  expect((await runtime.query("select id from trigger_runs")).rowCount).toBe(0);
+  const worker = registration!.sources[0];
+  if (!(worker instanceof KaneoWorker)) throw new Error("Expected Kaneo worker");
+  await worker.runOne();
+  const runs = await runtime.query(
+    "select id, output_context from trigger_runs where provider_event_receipt_id=$1",
+    [accepted.receiptId],
+  );
+  const runId = z.uuid().parse(runs.rows[0]?.["id"]);
   expect(runs.rows).toMatchObject([
     {
       output_context: {
@@ -106,7 +116,7 @@ it("dispatches duplicate signed moves once and requires one reply on the origina
   onTestFinished(() => app.hub.stop());
   await app.hub.processWorkflowOutbox();
   await vi.waitFor(() => expect(prompted).toHaveBeenCalledTimes(1));
-  const [step] = await database.listWorkflowStepRunsForTriggerRun(accepted.runId);
+  const [step] = await database.listWorkflowStepRunsForTriggerRun(runId);
   const executionId = z.uuid().parse(step?.agentExecutionId);
   const token = deriveAgentExecutionCompletionToken(completionTokenSecret, executionId);
   const call = async (name: string, args: Record<string, unknown> = {}) => {
@@ -156,7 +166,7 @@ it("dispatches duplicate signed moves once and requires one reply on the origina
     result: { content: [{ text: "Execution finished" }] },
   });
   await app.hub.processWorkflowOutbox();
-  expect(await database.findTriggerRunById(accepted.runId)).toMatchObject({ status: "succeeded" });
+  expect(await database.findTriggerRunById(runId)).toMatchObject({ status: "succeeded" });
   expect(await database.findAgentExecutionById(executionId)).toMatchObject({
     outputEmissions: { "kaneo.reply": 1 },
   });

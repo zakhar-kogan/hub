@@ -1,11 +1,10 @@
 import { createHmac } from "node:crypto";
 import { expect, it, vi } from "vitest";
-import { createMemoryDatabase } from "../../db/memory.js";
-import { EntitlementsService } from "../../entitlements/service.js";
 import { compileTriggerDocument } from "../../triggers/configuration/index.js";
 import { webhookYaml } from "../../triggers/webhook/test-fixture.js";
-import type { WebhookStore } from "../../triggers/webhook/index.js";
-import { kaneoRegistrations } from "./index.js";
+import { KaneoApi, DeliveryError } from "./api.js";
+import { handleKaneoEvent, kaneoReply, readKaneoConfig } from "./index.js";
+import { failure } from "./worker.js";
 
 const env = {
   PASEO_HUB_KANEO_ORIGIN: "https://kaneo.test",
@@ -26,17 +25,8 @@ const task = {
   status: "in-progress",
 };
 function setup() {
-  const database = createMemoryDatabase({});
-  const service = new EntitlementsService(database, { seats: async () => 0 });
-  vi.spyOn(service, "usage").mockResolvedValue({
-    meter: "executions.monthly",
-    used: 0,
-    limit: null,
-  });
-  const accept = vi
-    .fn<WebhookStore["accept"]>()
-    .mockResolvedValue({ status: "accepted", runId: "run" });
-  const store = { ...database.webhooks, authenticate: async () => "org", accept };
+  const config = readKaneoConfig(env)!;
+  const accept = vi.fn(async () => new Response(null, { status: 202 }));
   const send = vi
     .fn<typeof fetch>()
     .mockImplementation(async (url) =>
@@ -44,7 +34,7 @@ function setup() {
         typeof url === "string" && url.includes("/label/") ? [{ name: "agent" }] : task,
       ),
     );
-  const [provider] = kaneoRegistrations(env, store, service, send);
+  const api = new KaneoApi(config, send);
   const event = {
     event: "task.status_changed",
     timestamp: new Date().toISOString(),
@@ -57,7 +47,7 @@ function setup() {
     secret: string | null = env.PASEO_HUB_KANEO_SECRET,
   ) {
     const body = JSON.stringify({ ...event, ...changes });
-    return provider!.requests[0]!.handle(
+    return handleKaneoEvent(
       new Request("https://hub.test/api/integrations/kaneo/events", {
         method: "POST",
         body,
@@ -66,24 +56,23 @@ function setup() {
             ? {}
             : { "X-Kaneo-Signature": createHmac("sha256", secret).update(body).digest("hex") },
       }),
+      config,
+      accept,
     );
   }
-  return { post, send, accept, reply: provider!.outputs[0]!, store, service };
+  return { post, send, accept, reply: kaneoReply(config, api), api };
 }
 
 it("requires operator configuration and an explicit output grant", () => {
-  const { store, service } = setup();
-  expect(kaneoRegistrations({}, store, service)).toEqual([]);
-  expect(() => kaneoRegistrations({ ...env, PASEO_HUB_KANEO_SECRET: "" }, store, service)).toThrow(
-    /configuration/,
-  );
+  expect(readKaneoConfig({})).toBeUndefined();
+  expect(() => readKaneoConfig({ ...env, PASEO_HUB_KANEO_SECRET: "" })).toThrow(/configuration/);
   const yaml = webhookYaml + "  outputs:\n    kaneo.reply: { max: 1 }\n";
   expect(compileTriggerDocument(yaml).events[0]?.steps[0]?.allowOutputs).toMatchObject([
     { type: "kaneo.reply", max: 1 },
   ]);
 });
 it("rejects forged and expired events and ignores unrelated deliveries before API reads", async () => {
-  const { post, send } = setup();
+  const { post, accept } = setup();
   expect((await post({}, null)).status).toBe(401);
   expect((await post({}, "wrong")).status).toBe(401);
   expect((await post({ padding: "x".repeat(32 * 1024) })).status).toBe(413);
@@ -95,40 +84,57 @@ it("rejects forged and expired events and ignores unrelated deliveries before AP
     204,
   );
   expect((await post({ task: { id: ".." } })).status).toBe(400);
-  expect(send).not.toHaveBeenCalled();
-});
-it("checks current project, status and label and fails closed on API errors", async () => {
-  const { post, send, accept } = setup();
-  for (const data of [
-    { ...task, id: "another" },
-    { ...task, status: "done" },
-    { ...task, projectId: "another" },
-  ]) {
-    send.mockResolvedValueOnce(Response.json(data));
-    expect((await post()).status).toBe(204);
-  }
-  send.mockResolvedValueOnce(Response.json(task)).mockResolvedValueOnce(Response.json([]));
-  expect((await post()).status).toBe(204);
-  send.mockResolvedValueOnce(new Response(null, { status: 403 }));
-  expect((await post()).status).toBe(502);
   expect(accept).not.toHaveBeenCalled();
 });
-it("uses stable delivery keys and scopes the reply to the verified task", async () => {
-  const { post, send, accept, reply } = setup();
-  expect((await post()).status).toBe(202);
-  expect((await post()).status).toBe(202);
-  const input = accept.mock.calls[0]![0];
-  expect(input.idempotencyKey).toMatch(/^kaneo-[a-f0-9]{64}$/u);
-  expect(input.idempotencyKey).toBe(accept.mock.calls[1]![0].idempotencyKey);
-  expect(JSON.parse(input.delivery.body)).toMatchObject({ task });
-  expect(JSON.stringify(input.delivery)).not.toContain(env.PASEO_HUB_KANEO_API_KEY);
+
+it("accepts only verified fields without making any Kaneo reads", async () => {
+  const { post, send, accept } = setup();
+  expect((await post({ extra: "untrusted" })).status).toBe(202);
+  expect((await post({ extra: "untrusted" })).status).toBe(202);
+  expect(accept.mock.calls[0]).toEqual(accept.mock.calls[1]);
+  expect(accept.mock.calls[0]).toMatchObject([
+    { task: { id: "card" } },
+    expect.stringMatching(/^[a-f0-9]{64}$/u),
+  ]);
+  expect(JSON.stringify(accept.mock.calls)).not.toContain("untrusted");
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("bounds retry delays and never includes response text in errors", async () => {
+  const { api, send } = setup();
+  send.mockResolvedValueOnce(
+    new Response("secret", { status: 429, headers: { "retry-after": "20" } }),
+  );
+  const retry = await api.task(task.id).catch((error: unknown) => failure(error, 1));
+  expect(retry).toEqual({ state: "pending", reason: "kaneo_http_429", delayMs: 20000 });
+  expect(failure(new DeliveryError("kaneo_timeout", true), 4)).toEqual({
+    state: "failed",
+    reason: "kaneo_timeout",
+  });
+  send.mockResolvedValueOnce(new Response("secret", { status: 401 }));
+  await expect(api.task(task.id)).rejects.toThrow(/^kaneo_http_401$/u);
+  send.mockResolvedValueOnce(Response.json({ ...task, id: "other" }));
+  await expect(api.task(task.id)).rejects.toThrow(/wrong_task/);
+  send.mockResolvedValueOnce(new Response("x".repeat(128 * 1024 + 1)));
+  await expect(api.task(task.id)).rejects.toThrow(/too_large/);
+});
+
+it("scopes a confirmed reply to the verified task", async () => {
+  const { reply, send } = setup();
+  const target = {
+    provider: "kaneo",
+    origin: env.PASEO_HUB_KANEO_ORIGIN,
+    endpointId: env.PASEO_HUB_KANEO_ENDPOINT_ID,
+    projectId: task.projectId,
+    taskId: task.id,
+  };
   expect(reply.available?.({ provider: "webhook" })).toBe(false);
-  expect(reply.available?.(input.replyTarget)).toBe(true);
+  expect(reply.available?.(target)).toBe(true);
   const call = {
     agentExecutionId: "execution",
     toolType: "kaneo.reply",
     args: { content: "Ready", taskId: "other" },
-    outputContext: input.replyTarget,
+    outputContext: target,
   };
   send.mockClear();
   for (const content of [" \n ", "x".repeat(10_001)]) {
@@ -149,10 +155,10 @@ it("uses stable delivery keys and scopes the reply to the verified task", async 
   send
     .mockResolvedValueOnce(Response.json(task))
     .mockResolvedValueOnce(Response.json({ id: "comment", taskId: "other", type: "comment" }));
-  await expect(reply.execute(call)).rejects.toThrow(/confirm/);
+  await expect(reply.execute(call)).rejects.toThrow(/invalid_kaneo_response/);
   send.mockResolvedValueOnce(Response.json({ ...task, projectId: "other" }));
   await expect(reply.execute(call)).rejects.toThrow(/left/);
   await expect(
-    reply.execute({ ...call, outputContext: { ...input.replyTarget, endpointId: "other" } }),
+    reply.execute({ ...call, outputContext: { ...target, endpointId: "other" } }),
   ).rejects.toThrow();
 });

@@ -3,7 +3,7 @@ import type { DatabaseRuntime, QueryHandle } from "../../../db/runtime/index.js"
 import { acceptWorkflowRun } from "../../../db/workflow-intake.js";
 import { parseCompiledHubConfig } from "../../../config/compiler.js";
 import { defaultInputs } from "../../invocation.js";
-import type { WebhookEndpoint, WebhookStore } from "../index.js";
+import type { WebhookDelivery, WebhookEndpoint, WebhookStore } from "../index.js";
 import { frameWebhookPrompt } from "./prompt.js";
 
 const deliveriesPerMinute = 60;
@@ -95,33 +95,8 @@ export class WebhookRepository implements WebhookStore {
 
   async accept(input: Parameters<WebhookStore["accept"]>[0]): ReturnType<WebhookStore["accept"]> {
     return this.runtime.transaction(async (client) => {
-      // Serialize acceptance with trigger edits. Read the active revision after acquiring the lock.
-      const {
-        rows: [trigger],
-      } = await client.query<{
-        organization_id: string;
-        runtime_project_id: string;
-        enabled: boolean;
-      }>(
-        `select t.organization_id, t.runtime_project_id, t.enabled
-         from organization_triggers t join trigger_webhooks w on w.trigger_id = t.id
-         where w.endpoint_id = $1 for update of t`,
-        [input.endpointId],
-      );
-      const {
-        rows: [endpoint],
-      } = await client.query<{
-        secret_hash: string | null;
-        window_started_at: Date | null;
-        window_count: number;
-      }>(
-        `select secret_hash, window_started_at, window_count
-         from trigger_webhooks where endpoint_id = $1 for update`,
-        [input.endpointId],
-      );
-      if (!matchesSecret(input.token, endpoint?.secret_hash) || !trigger || !endpoint) {
-        return { status: "unauthorized" };
-      }
+      const trigger = await lockWebhook(client, input.endpointId, input.token);
+      if (!trigger) return { status: "unauthorized" };
       const key = input.idempotencyKey;
       const deliveryId =
         key === null
@@ -141,67 +116,158 @@ export class WebhookRepository implements WebhookStore {
       if (!trigger.enabled) return { status: "disabled" };
       if (!input.hasExecutionHeadroom) return { status: "limit" };
       const now = new Date(input.delivery.receivedAt);
-      const inWindow =
-        endpoint.window_started_at !== null &&
-        now.getTime() - endpoint.window_started_at.getTime() < minuteMs;
-      const count = inWindow ? endpoint.window_count : 0;
-      if (count >= deliveriesPerMinute) return { status: "rate_limited" };
-      const {
-        rows: [revision],
-      } = await client.query<{ id: string; normalized_configuration: unknown }>(
-        `select r.id, r.normalized_configuration from projects p join project_configuration_revisions r
-         on r.id = p.active_configuration_revision_id where p.id = $1 and p.status = 'active'`,
-        [trigger.runtime_project_id],
-      );
-      if (!revision) return { status: "disabled" };
-      const configuration = parseCompiledHubConfig(revision.normalized_configuration);
-      const configured = configuration.triggers.find(({ on }) => on === "webhook.received");
-      if (!configured) throw new Error("Webhook trigger configuration is missing.");
-      const receiptId = randomUUID();
-      await client.query(
-        `insert into provider_event_receipts
-           (id, organization_id, provider, delivery_id, source, payload, received_at, accepted_routes)
-         values ($1, $2, 'webhook', $3, 'webhook.received', $4, $5, $6)`,
-        [
-          receiptId,
-          trigger.organization_id,
-          deliveryId,
-          input.delivery,
-          now,
-          JSON.stringify([
-            {
-              projectId: trigger.runtime_project_id,
-              configurationRevisionId: revision.id,
-              connectionId: null,
-              resourceId: null,
-            },
-          ]),
-        ],
-      );
-      const accepted = await acceptWorkflowRun(client, {
-        organizationId: trigger.organization_id,
-        projectId: trigger.runtime_project_id,
-        configurationRevisionId: revision.id,
-        providerEventReceiptId: receiptId,
-        configuredTriggerName: configured.name,
-        prompt: frameWebhookPrompt(input.delivery),
-        inputs: defaultInputs(configured.inputs),
-        triggerContext: {
-          provider: "webhook",
-          deliveryId,
-          event: { contentType: input.delivery.contentType, receivedAt: input.delivery.receivedAt },
-        },
-        outputContext: input.replyTarget ?? { provider: "webhook" },
-        conversation: null,
-        deadlineAt: new Date(now.getTime() + configured.maxRuntimeMs),
-        stepIds: configured.steps.map(({ id }) => id),
-        createdAt: now,
+      const receipt = await saveWebhookReceipt(client, trigger, deliveryId, now, input.delivery);
+      if (receipt.status !== "accepted") return receipt;
+      const accepted = await queueWebhookRun(client, {
+        trigger,
+        deliveryId,
+        receiptId: receipt.receiptId,
+        revision: receipt.revision,
+        delivery: input.delivery,
+        outputContext: { provider: "webhook" },
+        now,
       });
-      await client.query(
-        `update trigger_webhooks set window_started_at = $2, window_count = $3 where endpoint_id = $1`,
-        [input.endpointId, inWindow ? endpoint.window_started_at : now, count + 1],
-      );
       return { status: "accepted", runId: accepted.id };
     });
   }
+}
+
+export async function lockWebhook(client: QueryHandle, endpointId: string, token: string) {
+  // Serialize acceptance with trigger edits. Read the active revision after acquiring the lock.
+  const {
+    rows: [trigger],
+  } = await client.query<{
+    organization_id: string;
+    runtime_project_id: string;
+    enabled: boolean;
+  }>(
+    `select t.organization_id, t.runtime_project_id, t.enabled
+         from organization_triggers t join trigger_webhooks w on w.trigger_id = t.id
+         where w.endpoint_id = $1 for update of t`,
+    [endpointId],
+  );
+  const {
+    rows: [endpoint],
+  } = await client.query<{
+    secret_hash: string | null;
+    window_started_at: Date | null;
+    window_count: number;
+  }>(
+    `select secret_hash, window_started_at, window_count
+         from trigger_webhooks where endpoint_id = $1 for update`,
+    [endpointId],
+  );
+  if (!matchesSecret(token, endpoint?.secret_hash) || !trigger || !endpoint) return undefined;
+  return {
+    endpointId,
+    ...trigger,
+    windowStartedAt: endpoint.window_started_at,
+    windowCount: endpoint.window_count,
+  };
+}
+type LockedWebhook = NonNullable<Awaited<ReturnType<typeof lockWebhook>>>;
+
+export async function activeWebhookRevision(client: QueryHandle, projectId: string) {
+  const {
+    rows: [revision],
+  } = await client.query<{ id: string; normalized_configuration: unknown }>(
+    `select r.id, r.normalized_configuration from projects p join project_configuration_revisions r
+         on r.id = p.active_configuration_revision_id where p.id = $1 and p.status = 'active'`,
+    [projectId],
+  );
+
+  return revision;
+}
+type Revision = NonNullable<Awaited<ReturnType<typeof activeWebhookRevision>>>;
+
+/** Store and meter a new delivery while holding the trigger and endpoint locks. */
+export async function saveWebhookReceipt(
+  client: QueryHandle,
+  endpoint: LockedWebhook,
+  deliveryId: string,
+  now: Date,
+  payload: unknown,
+): Promise<
+  | { status: "accepted"; receiptId: string; revision: Revision }
+  | { status: "disabled" | "rate_limited" }
+> {
+  const inWindow =
+    endpoint.windowStartedAt !== null &&
+    now.getTime() - endpoint.windowStartedAt.getTime() < minuteMs;
+  const count = inWindow ? endpoint.windowCount : 0;
+  if (count >= deliveriesPerMinute) return { status: "rate_limited" };
+  const revision = await activeWebhookRevision(client, endpoint.runtime_project_id);
+  if (!revision) return { status: "disabled" };
+  const receiptId = randomUUID();
+  await client.query(
+    `insert into provider_event_receipts
+           (id, organization_id, provider, delivery_id, source, payload, received_at, accepted_routes)
+         values ($1, $2, 'webhook', $3, 'webhook.received', $4, $5, $6)`,
+    [
+      receiptId,
+      endpoint.organization_id,
+      deliveryId,
+      payload,
+      now,
+      JSON.stringify([
+        {
+          projectId: endpoint.runtime_project_id,
+          configurationRevisionId: revision.id,
+          connectionId: null,
+          resourceId: null,
+        },
+      ]),
+    ],
+  );
+  await client.query(
+    `update trigger_webhooks set window_started_at = $2, window_count = $3 where endpoint_id = $1`,
+    [endpoint.endpointId, inWindow ? endpoint.windowStartedAt : now, count + 1],
+  );
+
+  return { status: "accepted", receiptId, revision };
+}
+
+/** The normal webhook queues immediately. A verified integration can populate its receipt first. */
+export async function queueWebhookRun(
+  client: QueryHandle,
+  {
+    trigger,
+    revision,
+    receiptId,
+    deliveryId,
+    delivery,
+    outputContext,
+    now,
+  }: {
+    trigger: LockedWebhook;
+    revision: Revision;
+    receiptId: string;
+    deliveryId: string;
+    delivery: WebhookDelivery;
+    outputContext: Record<string, unknown>;
+    now: Date;
+  },
+) {
+  const configuration = parseCompiledHubConfig(revision.normalized_configuration);
+  const configured = configuration.triggers.find(({ on }) => on === "webhook.received");
+  if (!configured) throw new Error("Webhook trigger configuration is missing.");
+  return acceptWorkflowRun(client, {
+    organizationId: trigger.organization_id,
+    projectId: trigger.runtime_project_id,
+    configurationRevisionId: revision.id,
+    providerEventReceiptId: receiptId,
+    configuredTriggerName: configured.name,
+    prompt: frameWebhookPrompt(delivery),
+    inputs: defaultInputs(configured.inputs),
+    triggerContext: {
+      provider: "webhook",
+      deliveryId,
+      event: { contentType: delivery.contentType, receivedAt: delivery.receivedAt },
+    },
+    outputContext: outputContext,
+    conversation: null,
+    deadlineAt: new Date(now.getTime() + configured.maxRuntimeMs),
+    stepIds: configured.steps.map(({ id }) => id),
+    createdAt: now,
+  });
 }

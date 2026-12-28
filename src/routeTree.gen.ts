@@ -44,6 +44,7 @@ import { Route as ApiIntegrationsSlackCallbackRouteImport } from './routes/api/i
 import { Route as ApiIntegrationsLinearEventsRouteImport } from './routes/api/integrations/linear/events'
 import { Route as ApiIntegrationsLinearCallbackRouteImport } from './routes/api/integrations/linear/callback'
 import { Route as ApiIntegrationsKaneoEventsRouteImport } from './routes/api/integrations/kaneo/events'
+import { Route as ApiIntegrationsKaneoDeliveriesRouteImport } from './routes/api/integrations/kaneo/deliveries'
 import { Route as ApiIntegrationsGithubSetupRouteImport } from './routes/api/integrations/github/setup'
 import { Route as ApiIntegrationsGithubCallbackRouteImport } from './routes/api/integrations/github/callback'
 import { Route as ApiIntegrationsDiscordCallbackRouteImport } from './routes/api/integrations/discord/callback'
@@ -245,6 +246,12 @@ const ApiIntegrationsKaneoEventsRoute =
     path: '/api/integrations/kaneo/events',
     getParentRoute: () => rootRouteImport,
   } as any)
+const ApiIntegrationsKaneoDeliveriesRoute =
+  ApiIntegrationsKaneoDeliveriesRouteImport.update({
+    id: '/api/integrations/kaneo/deliveries',
+    path: '/api/integrations/kaneo/deliveries',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiIntegrationsGithubSetupRoute =
   ApiIntegrationsGithubSetupRouteImport.update({
     id: '/api/integrations/github/setup',
@@ -387,6 +394,7 @@ export interface FileRoutesByFullPath {
   '/api/integrations/discord/callback': typeof ApiIntegrationsDiscordCallbackRoute
   '/api/integrations/github/callback': typeof ApiIntegrationsGithubCallbackRoute
   '/api/integrations/github/setup': typeof ApiIntegrationsGithubSetupRoute
+  '/api/integrations/kaneo/deliveries': typeof ApiIntegrationsKaneoDeliveriesRoute
   '/api/integrations/kaneo/events': typeof ApiIntegrationsKaneoEventsRoute
   '/api/integrations/linear/callback': typeof ApiIntegrationsLinearCallbackRoute
   '/api/integrations/linear/events': typeof ApiIntegrationsLinearEventsRoute
@@ -438,6 +446,7 @@ export interface FileRoutesByTo {
   '/api/integrations/discord/callback': typeof ApiIntegrationsDiscordCallbackRoute
   '/api/integrations/github/callback': typeof ApiIntegrationsGithubCallbackRoute
   '/api/integrations/github/setup': typeof ApiIntegrationsGithubSetupRoute
+  '/api/integrations/kaneo/deliveries': typeof ApiIntegrationsKaneoDeliveriesRoute
   '/api/integrations/kaneo/events': typeof ApiIntegrationsKaneoEventsRoute
   '/api/integrations/linear/callback': typeof ApiIntegrationsLinearCallbackRoute
   '/api/integrations/linear/events': typeof ApiIntegrationsLinearEventsRoute
@@ -493,6 +502,7 @@ export interface FileRoutesById {
   '/api/integrations/discord/callback': typeof ApiIntegrationsDiscordCallbackRoute
   '/api/integrations/github/callback': typeof ApiIntegrationsGithubCallbackRoute
   '/api/integrations/github/setup': typeof ApiIntegrationsGithubSetupRoute
+  '/api/integrations/kaneo/deliveries': typeof ApiIntegrationsKaneoDeliveriesRoute
   '/api/integrations/kaneo/events': typeof ApiIntegrationsKaneoEventsRoute
   '/api/integrations/linear/callback': typeof ApiIntegrationsLinearCallbackRoute
   '/api/integrations/linear/events': typeof ApiIntegrationsLinearEventsRoute
@@ -548,6 +558,7 @@ export interface FileRouteTypes {
     | '/api/integrations/discord/callback'
     | '/api/integrations/github/callback'
     | '/api/integrations/github/setup'
+    | '/api/integrations/kaneo/deliveries'
     | '/api/integrations/kaneo/events'
     | '/api/integrations/linear/callback'
     | '/api/integrations/linear/events'
@@ -599,6 +610,7 @@ export interface FileRouteTypes {
     | '/api/integrations/discord/callback'
     | '/api/integrations/github/callback'
     | '/api/integrations/github/setup'
+    | '/api/integrations/kaneo/deliveries'
     | '/api/integrations/kaneo/events'
     | '/api/integrations/linear/callback'
     | '/api/integrations/linear/events'
@@ -653,6 +665,7 @@ export interface FileRouteTypes {
     | '/api/integrations/discord/callback'
     | '/api/integrations/github/callback'
     | '/api/integrations/github/setup'
+    | '/api/integrations/kaneo/deliveries'
     | '/api/integrations/kaneo/events'
     | '/api/integrations/linear/callback'
     | '/api/integrations/linear/events'
@@ -696,6 +709,7 @@ export interface RootRouteChildren {
   ApiIntegrationsDiscordCallbackRoute: typeof ApiIntegrationsDiscordCallbackRoute
   ApiIntegrationsGithubCallbackRoute: typeof ApiIntegrationsGithubCallbackRoute
   ApiIntegrationsGithubSetupRoute: typeof ApiIntegrationsGithubSetupRoute
+  ApiIntegrationsKaneoDeliveriesRoute: typeof ApiIntegrationsKaneoDeliveriesRoute
   ApiIntegrationsKaneoEventsRoute: typeof ApiIntegrationsKaneoEventsRoute
   ApiIntegrationsLinearCallbackRoute: typeof ApiIntegrationsLinearCallbackRoute
   ApiIntegrationsLinearEventsRoute: typeof ApiIntegrationsLinearEventsRoute
@@ -950,6 +964,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiIntegrationsKaneoEventsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/integrations/kaneo/deliveries': {
+      id: '/api/integrations/kaneo/deliveries'
+      path: '/api/integrations/kaneo/deliveries'
+      fullPath: '/api/integrations/kaneo/deliveries'
+      preLoaderRoute: typeof ApiIntegrationsKaneoDeliveriesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/integrations/github/setup': {
       id: '/api/integrations/github/setup'
       path: '/api/integrations/github/setup'
@@ -1195,6 +1216,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiIntegrationsDiscordCallbackRoute: ApiIntegrationsDiscordCallbackRoute,
   ApiIntegrationsGithubCallbackRoute: ApiIntegrationsGithubCallbackRoute,
   ApiIntegrationsGithubSetupRoute: ApiIntegrationsGithubSetupRoute,
+  ApiIntegrationsKaneoDeliveriesRoute: ApiIntegrationsKaneoDeliveriesRoute,
   ApiIntegrationsKaneoEventsRoute: ApiIntegrationsKaneoEventsRoute,
   ApiIntegrationsLinearCallbackRoute: ApiIntegrationsLinearCallbackRoute,
   ApiIntegrationsLinearEventsRoute: ApiIntegrationsLinearEventsRoute,

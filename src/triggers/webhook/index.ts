@@ -2,7 +2,13 @@ import type { EntitlementsService } from "../../entitlements/service.js";
 import { readBoundedRequestBody } from "../../http/request-body.js";
 import type { TriggerProvider } from "../index.js";
 
-export { WebhookRepository } from "./internal/repository.js";
+export {
+  WebhookRepository,
+  lockWebhook,
+  activeWebhookRevision,
+  saveWebhookReceipt,
+  queueWebhookRun,
+} from "./internal/repository.js";
 
 export interface WebhookEndpoint {
   triggerId: string;
@@ -38,13 +44,6 @@ export interface WebhookStore {
     token: string;
     idempotencyKey: string | null;
     delivery: WebhookDelivery;
-    replyTarget?: {
-      provider: "kaneo";
-      endpointId: string;
-      projectId: string;
-      taskId: string;
-      origin: string;
-    };
     hasExecutionHeadroom: boolean;
   }): Promise<WebhookAcceptance>;
 }
@@ -58,7 +57,6 @@ export async function handleWebhookDelivery(
   endpointId: string,
   store: WebhookStore,
   entitlements: EntitlementsService,
-  replyTarget?: Parameters<WebhookStore["accept"]>[0]["replyTarget"],
 ): Promise<Response> {
   const token = bearerPattern.exec(request.headers.get("authorization") ?? "")?.[1];
   if (token === undefined || !endpointPattern.test(endpointId)) return unauthorized();
@@ -77,7 +75,6 @@ export async function handleWebhookDelivery(
     token,
     idempotencyKey,
     delivery,
-    ...(replyTarget === undefined ? {} : { replyTarget }),
     hasExecutionHeadroom: limit === null || used < limit,
   });
   return acceptanceResponse(result);
@@ -105,7 +102,9 @@ async function readDelivery(request: Request): Promise<WebhookDelivery | Respons
   return { body, contentType, receivedAt: new Date().toISOString() };
 }
 
-function acceptanceResponse(result: WebhookAcceptance): Response {
+export function acceptanceResponse(
+  result: WebhookAcceptance | { status: "accepted"; receiptId: string },
+): Response {
   switch (result.status) {
     case "accepted":
       return Response.json(result, { status: 202 });
